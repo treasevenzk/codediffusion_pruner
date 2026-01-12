@@ -235,6 +235,7 @@ class AttachMap : public ObjectRef {
  */
 class StateNode : public Object {
  public:
+  int sketch_id = -1;
   /*! \brief Current stages and loop structures. */
   Array<Stage> stages;
   /*! \brief History transformation steps. */
@@ -272,6 +273,7 @@ class StateNode : public Object {
  */
 class State : public ObjectRef {
  public:
+  int sketch_id = -1;
   /*!
    * \brief The constructor.
    * \param ops `te::Operation`s for a compute declaration.

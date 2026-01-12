@@ -132,7 +132,7 @@ def extract_tasks(
     # create search tasks
     tasks = []
     weights = []
-    for wkl_key, weight in env.wkl_key_to_weight.items():
+    for wkl_key, (weight, func_names) in env.wkl_key_to_weight.items():
         tasks.append(
             SearchTask(
                 workload_key=wkl_key,
@@ -142,6 +142,13 @@ def extract_tasks(
                 # When auto scheduler is used in end to end network, try to apply layout rewrite
                 # to improve the overall performance
                 layout_rewrite_option=LayoutRewriteOption.get_target_default(target, True),
+                task_inputs=(
+                    env.wkl_key_to_input_names[wkl_key]
+                    if wkl_key in env.wkl_key_to_input_names
+                    else None
+                ),
+                task_inputs_save_to_file=True,
+                desc=",".join(func_names),
             )
         )
         weights.append(weight)
@@ -166,6 +173,8 @@ class TracingEnvironment:
         self.tracing_mode = tracing_mode
         self.relay_disable_build_cache = "false"
         self.wkl_key_to_weight = {}
+        self.func_name_to_wkl_key = {}
+        self.wkl_key_to_input_names = {}
 
     def __enter__(self):
         TracingEnvironment.current = self
@@ -174,7 +183,7 @@ class TracingEnvironment:
     def __exit__(self, exc_type, exc_val, exc_tb):
         TracingEnvironment.current = None
 
-    def add_workload_key(self, workload_key):
+    def add_workload_key(self, func_name, workload_key):
         """Add the workload key of a search task
 
         Parameters
@@ -182,9 +191,15 @@ class TracingEnvironment:
         workload_key: str
             The workload key of a task
         """
+        self.func_name_to_wkl_key[func_name] = workload_key
         if workload_key not in self.wkl_key_to_weight:
-            self.wkl_key_to_weight[workload_key] = 0
-        self.wkl_key_to_weight[workload_key] += 1
+            self.wkl_key_to_weight[workload_key] = (0, set())
+        weight, func_names = self.wkl_key_to_weight[workload_key]
+        func_names.add(func_name)
+        self.wkl_key_to_weight[workload_key] = (weight+1, func_names)
+
+    def add_workload_input_names(self, workload_key, input_names):
+        self.wkl_key_to_input_names[workload_key] = input_names
 
 
 @tvm._ffi.register_func("auto_scheduler.enter_layout_rewrite")
@@ -277,6 +292,9 @@ def auto_schedule_topi(func_name, outs):
         None in the tracing mode so that the fallback topi schedule will be used.
     """
     # pylint: disable=import-outside-toplevel
+    from tvm.auto_scheduler.measure import (
+        _prepare_input_map,
+    )
 
     io_tensors, has_layout_free, has_complex_op = traverse_to_get_io_tensors(outs)
     if not io_tensors:  # The compute includes dynamic shapes which are not supported yet.
@@ -287,7 +305,7 @@ def auto_schedule_topi(func_name, outs):
     except tvm.error.TVMError as err:
         logger.info("Failed to create a ComputeDAG for auto_scheduler: %s", str(err))
         return None
-
+    workload_key = dag.workload_key()
     key = register_workload_tensors(dag.workload_key(), io_tensors)
     target = tvm.target.Target.current()
 
@@ -307,7 +325,10 @@ def auto_schedule_topi(func_name, outs):
     if env.tracing_mode in [TracingMode.EXTRACT_TASK, TracingMode.EXTRACT_COMPLEX_TASK_ONLY]:
         # in the task extraction mode
         if has_complex_op or env.tracing_mode == TracingMode.EXTRACT_TASK:
-            env.add_workload_key(key)
+            env.add_workload_key(func_name, key)
+            input_map = _prepare_input_map(io_tensors, workload_key)
+            if input_map:
+                env.add_workload_input_names(key, list(input_map.values()))
     elif env.tracing_mode == TracingMode.PREPARE_LAYOUT_REWRITE:
         # in prepare_layout_rewrite mode
         if (

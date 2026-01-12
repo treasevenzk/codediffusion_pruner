@@ -205,6 +205,8 @@ class SketchPolicy(SearchPolicy):
         seed=None,
         verbose=1,
         init_search_callbacks=None,
+        target_states=None,
+        target_sketch="",
     ):
         if params is None:
             params = SketchPolicy.DEFAULT_PARAMS
@@ -222,6 +224,8 @@ class SketchPolicy(SearchPolicy):
             seed or random.randint(1, 1 << 30),
             verbose,
             init_search_callbacks,
+            target_states,
+            target_sketch,
         )
 
     def generate_sketches(self, print_for_debug=False):

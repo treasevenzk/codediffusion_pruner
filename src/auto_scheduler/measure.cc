@@ -61,10 +61,11 @@ static const char* ErrorNoToStr[] = {
 };
 
 /********** Measure input and result **********/
-MeasureInput::MeasureInput(SearchTask task, State state) {
+MeasureInput::MeasureInput(SearchTask task, State state, std::string sketch) {
   auto node = make_object<MeasureInputNode>();
   node->task = std::move(task);
   node->state = std::move(state);
+  node->sketch = sketch;
   data_ = std::move(node);
 }
 

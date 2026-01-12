@@ -75,8 +75,38 @@ TVM_REGISTER_NODE_TYPE(SketchPolicyNode);
 
 SketchPolicy::SketchPolicy(SearchTask task, CostModel program_cost_model, CostModel program_cost_model_PSA,
                            Map<String, ObjectRef> params, int seed, int verbose,
-                           Optional<Array<SearchCallback>> init_search_callbacks) {
+                           Optional<Array<SearchCallback>> init_search_callbacks,
+                           Array<State> target_states, std::string target_sketch) {
   auto node = make_object<SketchPolicyNode>();
+
+  node->target_states = std::move(target_states);
+  node->target_sketch = std::move(target_sketch);
+
+  if (node->target_states.defined()) {
+    for (size_t state_idx = 0; state_idx < node->target_states.size(); ++state_idx) {
+      auto state = node->target_states[state_idx];
+      auto pstate = state.CopyOnWrite();
+
+      std::vector<std::tuple<size_t, size_t, size_t, std::vector<int>>> sp_steps;
+
+      for (size_t step_id = 0; step_id < pstate->transform_steps.size(); ++step_id) {
+        if (auto ps = pstate->transform_steps[step_id].as<SplitStepNode>()) {
+          std::vector<int> lengths;
+          for (size_t i = 0; i < ps->lengths.size(); ++i) {
+            lengths.push_back(GetIntImm(ps->lengths[i].value()));
+          }
+          sp_steps.push_back(std::make_tuple(
+            ps->stage_id,
+            ps->iter_id,
+            GetIntImm(ps->extent.value()),
+            lengths
+          ));
+        }
+      }
+      node->target_sp_steps.push_back(sp_steps);
+    }
+  }
+
   node->search_task = std::move(task);
   node->program_cost_model_PSA = std::move(program_cost_model_PSA);
   node->program_cost_model = std::move(program_cost_model);
@@ -298,6 +328,27 @@ Array<State> SketchPolicyNode::SearchOneRound(int num_random_states, Array<State
   // 1. Generate sketches
   if (sketch_cache_.empty()) {
     sketch_cache_ = GenerateSketches();
+    if (target_sketch != ""){
+      Array<State> tmp_sketch_cache_;
+      for (size_t i = 0; i < sketch_cache_.size(); i++){
+        if (sketch_cache_[i].ToStr() == target_sketch) {
+          tmp_sketch_cache_.push_back(sketch_cache_[i]);
+        }
+      }
+      if (tmp_sketch_cache_.empty()) {
+        std::cout << "[LOG] target sketch not found" << std::endl;
+        target_sketch = "";
+      }
+      else {
+        sketch_cache_ = tmp_sketch_cache_;
+      }
+    }
+    for (size_t i = 0; i < sketch_cache_.size(); i++) {
+      *(int *)&sketch_cache_[i]->sketch_id = i;
+    }
+    for (State state : sketch_cache_) {
+      std::cout << "sketch_cache sketch_id: " << state->sketch_id << ", " << *(int *) &state->sketch_id << std::endl;
+    }
   }
 
   // 2. Sample the init population
@@ -315,6 +366,8 @@ Array<State> SketchPolicyNode::SearchOneRound(int num_random_states, Array<State
   //   init_population.push_back(item);
   // }
   init_population.insert(init_population.end(), random_sample.begin(), random_sample.end());
+  // 2. Sample the init population
+  //Array<State> init_population = SampleInitPopulation(sketch_cache_);
 
   // 3. Perform evolutionary search.
   // Also insert already measured good states to the initial population
@@ -435,6 +488,7 @@ Array<State> SketchPolicyNode::SampleInitPopulation(const Array<State>& sketches
     // Sample a batch of states randomly
     support::parallel_for(0, population, [this, &temp_states, &sketches, &rand_gens](int index) {
       // Randomly choose a sketch
+      size_t sketch_id = (rand_gens[index])() % sketches.size();
       State tmp_s = sketches[(rand_gens[index])() % sketches.size()];
       // Apply random annotation rules one by one
       bool valid = true;
@@ -447,6 +501,7 @@ Array<State> SketchPolicyNode::SampleInitPopulation(const Array<State>& sketches
       }
       if (valid) {
         temp_states[index] = std::move(tmp_s);
+        temp_states[index].sketch_id = sketch_id;
       }
     });
 
@@ -455,6 +510,7 @@ Array<State> SketchPolicyNode::SampleInitPopulation(const Array<State>& sketches
     for (auto tmp_s : temp_states) {
       if (tmp_s.defined()) {
         cand_states.push_back(std::move(tmp_s));
+        *(int *) &cand_states.back()->sketch_id = tmp_s.sketch_id;
       } else {
         fail_ct++;
       }
@@ -477,6 +533,7 @@ Array<State> SketchPolicyNode::SampleInitPopulation(const Array<State>& sketches
         if (pop_scores[i] > -1e10 && explored_state_strs.count(state_str) == 0) {
           // explored_state_strs.insert(state_str);
           out_states.push_back(std::move(cand_states[i]));
+          *(int *) &out_states.back()->sketch_id = *(int *) &cand_states[i]->sketch_id;
           unchange_cnt = 0;  // Reset the counter once we found a valid state
         } else {
           fail_ct++;
@@ -587,6 +644,7 @@ Array<State> SketchPolicyNode::EvolutionarySearch(const Array<State>& init_popul
       if (in_heap.count(state_str) == 0) {
         if (static_cast<int>(heap.size()) < out_size) {
           heap.emplace_back((*pnow)[i], pop_scores[i]);
+          heap.back().first.sketch_id = (*pnow)[i]->sketch_id;
           std::push_heap(heap.begin(), heap.end(), cmp);
           in_heap.insert(state_str);
         } else if (pop_scores[i] > heap.front().second) {
@@ -725,7 +783,14 @@ Array<MeasureInput> SketchPolicyNode::PickStatesWithEpsGreedy(const Array<State>
     if (!measured_states_set_.count(state_str)) {
       measured_states_set_.insert(std::move(state_str));
       measured_states_vector_.push_back(state);
-      inputs.push_back(MeasureInput(search_task, state));
+      std::string _sketch_str;
+      if (*(int *) &state->sketch_id >= 0) {
+        _sketch_str = sketch_cache_[*(int *) &state->sketch_id].ToStr();
+      }
+      else{
+        _sketch_str = "";
+      }
+      inputs.push_back(MeasureInput(search_task, state, _sketch_str));
     }
   }
 
@@ -755,8 +820,10 @@ void PreloadCustomSketchRuleNode::Callback(SearchPolicyNode* policy) {
 TVM_REGISTER_GLOBAL("auto_scheduler.SketchPolicy")
     .set_body_typed([](SearchTask task, CostModel program_cost_model, CostModel program_cost_model_PSA, Map<String, ObjectRef> params,
                        int seed, int verbose,
-                       Optional<Array<SearchCallback>> init_search_callbacks) {
-      return SketchPolicy(task, program_cost_model, program_cost_model_PSA, params, seed, verbose, init_search_callbacks);
+                       Optional<Array<SearchCallback>> init_search_callbacks,
+                      Array<State> target_states,
+                    std::string target_sketch) {
+      return SketchPolicy(task, program_cost_model, program_cost_model_PSA, params, seed, verbose, init_search_callbacks, target_states, target_sketch);
     });
 
 TVM_REGISTER_GLOBAL("auto_scheduler.SketchPolicyGenerateSketches")

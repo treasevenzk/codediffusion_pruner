@@ -85,9 +85,12 @@ class MeasureInputNode : public Object {
   /*! \brief The program state to be measured. */
   State state;
 
+  std::string sketch;
+
   void VisitAttrs(tvm::AttrVisitor* v) {
     v->Visit("task", &task);
     v->Visit("state", &state);
+    v->Visit("sketch", &sketch);
   }
 
   /*! \brief Do shallow copy. */
@@ -108,7 +111,8 @@ class MeasureInput : public ObjectRef {
    * \param task The SearchTask of this measure.
    * \param state The State to be measured.
    */
-  MeasureInput(SearchTask task, State state);
+  //MeasureInput(SearchTask task, State state);
+  MeasureInput(SearchTask task, State state, std::string sketch="");
 
   TVM_DEFINE_OBJECT_REF_METHODS(MeasureInput, ObjectRef, MeasureInputNode);
 };

@@ -86,13 +86,20 @@ def tune_and_evaluate(network_args, tuning_args, target, target_host, result_fil
                 % (idx, task.workload_key[:20])
             )
             print(task.compute_dag)
+            task.id = idx
 
         tuning_opt, measure_ctx = get_tuning_option(tuning_args, target)
         # tuning_opt, measure_ctx = get_tuning_option(tuning_args, target, len(tasks))
 
+        network = network_args['network']
+        batch_size = network_args['batch_size']
+        num_measures_per_round = tuning_args['num_measures_per_round']
+        group_type = tuning_args['group_type']
+        log_file_name = f"our-{network}-B{batch_size}-{num_measures_per_round}.tsv"
+
         # Run search
         tuner = auto_scheduler.TaskScheduler(tasks, task_weights,
-            load_model_file=tuning_args['load_model'], load_log_file=tuning_args['log_file'])
+            load_model_file=tuning_args['load_model'], load_log_file=tuning_args['log_file'], group_type=tuning_args['group_type'], log_file_name=log_file_name)
         # tuner = auto_scheduler.TaskScheduler(tasks, task_weights,
         #     load_model_file=tuning_args['load_model'], load_log_file=tuning_args['log_file'], strategy="round-robin")
         policy = 'sketch.%s' % (tuning_args['cost_model'])
@@ -157,6 +164,7 @@ if __name__ == "__main__":
     parser.add_argument("--early-stopping", type=int, default=-1)
     parser.add_argument("--verbose", type=int, default=1)
     parser.add_argument("--search-type", type=str, default='default', choices=['random', 'default'])
+    parser.add_argument("--group_type", default='operator')
     args = parser.parse_args()
 
     np.random.seed(args.seed)
@@ -188,7 +196,8 @@ if __name__ == "__main__":
         "cost_model": args.cost_model,
         "load_model": args.load_model,
         "n_lines": args.n_lines,
-        'psa_model_type': args.psa
+        'psa_model_type': args.psa,
+        "group_type": args.group_type
     }
 
     tune_and_evaluate(network_args, tuning_args, target, args.target_host,

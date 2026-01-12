@@ -382,6 +382,7 @@ class SearchTask(Object):
         task_inputs=None,
         task_inputs_overwrite=False,
         task_inputs_save_to_file=False,
+        desc="",
     ):
         assert (
             func is not None or workload_key is not None
@@ -426,6 +427,7 @@ class SearchTask(Object):
             hardware_params,
             layout_rewrite_option,
             task_input_names,
+            desc,
         )
 
     def tune(self, tuning_options, search_policy=None):
@@ -514,6 +516,7 @@ class SearchTask(Object):
             "hardware_params": self.hardware_params,
             "layout_rewrite_option": self.layout_rewrite_option,
             "task_input_names": self.task_input_names,
+            "desc": self.desc,
         }
 
     def __setstate__(self, state):
@@ -539,6 +542,7 @@ class SearchTask(Object):
             state["hardware_params"],
             state["layout_rewrite_option"],
             state["task_input_names"],
+            state["desc"],
         )
 
 

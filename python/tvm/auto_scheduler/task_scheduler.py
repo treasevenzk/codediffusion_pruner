@@ -29,6 +29,7 @@ import logging
 import pickle
 
 import numpy as np
+import heapq
 
 from .search_policy import SearchPolicy, SketchPolicy, PreloadMeasuredStates
 from .cost_model import RandomModel, XGBModel, MLPModel, LGBModel, TabNetModel, PSAModel, PAMModel
@@ -37,6 +38,9 @@ from .measure import ProgramMeasurer, EmptyBuilder, EmptyRunner
 from .measure_record import RecordReader
 from .dataset import make_dataset_from_log_file
 from . import _ffi_api
+
+import pandas as pd
+from sklearn.metrics.pairwise import cosine_similarity
 
 logger = logging.getLogger("auto_scheduler")
 
@@ -65,7 +69,42 @@ psamodel_params = {
         peak_performance=19490, glbmem_bandwidth=1555, vec_len = 11,
         active_blocks_per_sm = 1, sm_nums = 108, arch_sm_partition = 4, arch_warp_size = 32
     ),
+    "rtx_3080": dict(
+        peak_performance=29770, glbmem_bandwidth=760, vec_len=11,
+        active_blocks_per_sm = 1, sm_nums = 68, arch_sm_partition = 4, arch_warp_size = 32
+    ),
 }
+
+def task_desc_to_group_name(
+    task_desc
+):
+    task_layers = task_desc.split('_')
+    if task_layers[-1].isdigit():
+        task_layers.pop()
+    return '_'.join(task_layers)
+
+# Added by I.Jeong
+def make_task_group(
+    tasks
+):
+    group = {}
+    for idx, task in enumerate(tasks):
+        task_layers=task.desc.split('_')
+        
+        # remove last layer if it is a number
+        if task_layers[-1].isdigit():
+            task_layers.pop()
+        
+        # append task idx to the group (key: group name, value: task idx)
+        task_group_name = '_'.join(task_layers)
+        if task_group_name not in group:
+            group[task_group_name] = []
+            group[task_group_name].append(idx)
+        else:
+            group[task_group_name].append(idx)
+
+    return groupmake_search_policies
+
 
 def make_search_policies(
     search_policy,
@@ -75,8 +114,11 @@ def make_search_policies(
     verbose,
     load_model_file,
     load_log_file,
-    adapative_training,
-    disable_cost_model_update,
+    adapative_training=False,
+    target_states=None,
+    target_sketches=None,
+    cost_model=None,
+    disable_cost_model_update=False,
     psa_model_params = "a100_40",
     few_shot_learning='base_only',
 ):
@@ -188,17 +230,34 @@ def make_search_policies(
                 init_search_callbacks = [PreloadMeasuredStates(load_log_file)]
             else:
                 init_search_callbacks = None
-            search_policies = [
-                SketchPolicy(
-                    task,
-                    cost_model,
-                    cost_model_psa,
-                    params=search_policy_params,
-                    verbose=verbose,
-                    init_search_callbacks=init_search_callbacks,
-                )
-                for task in tasks
-            ]
+
+            if target_states == None:
+                search_policies = [
+                    SketchPolicy(
+                        task,
+                        cost_model,
+                        cost_model_psa,
+                        params=search_policy_params,
+                        verbose=verbose,
+                        init_search_callbacks=init_search_callbacks,
+                        target_states=target_states,
+                    )
+                    for task in tasks
+                ]
+            else:
+                search_policies = [
+                    SketchPolicy(
+                        task,
+                        cost_model,
+                        cost_model_psa,
+                        params={'evolutionary_search_num_iters': 2},
+                        verbose=verbose,
+                        init_search_callbacks=init_search_callbacks,
+                        target_states=target_states[task_desc_to_group_name(task.desc)] if task_desc_to_group_name(task.desc) in target_states.keys() else None,
+                        target_sketch=target_sketches[task_desc_to_group_name(task.desc)] if task_desc_to_group_name(task.desc) in target_sketches.keys() else "",
+                    )
+                    for idx, task in enumerate(tasks)
+                ]
         else:
             raise ValueError("Invalid search policy: " + search_policy)
     else:
@@ -208,7 +267,7 @@ def make_search_policies(
             assert isinstance(item, SearchPolicy)
         search_policies = search_policy
 
-    return search_policies
+    return search_policies, cost_model
 
 
 def derive_similarity_tag(dag, log_base=1.618):
@@ -298,8 +357,11 @@ class TaskScheduler:
         gamma: float = 0.5,
         backward_window_size: int = 3,
         callbacks=None,
+        log_file_name: str = "task_scheduler.tsv",
+        group_type: str = "operator",
     ):
         self.tasks = tasks
+        self.group_type = group_type
         if objective_func:  # use custom objective function
             self.objective_func = objective_func
         else:  # use weighted sum
@@ -307,6 +369,72 @@ class TaskScheduler:
                 self.objective_func = lambda costs: sum(c * w for c, w in zip(costs, task_weights))
             else:
                 self.objective_func = sum
+
+        self.grouped_task_ids = {}
+        if self.group_type == "operator":
+            for task in tasks:
+                task_group_name = task_desc_to_group_name(task.desc)
+                if task_group_name not in self.grouped_task_ids:
+                    self.grouped_task_ids[task_group_name] = []
+                self.grouped_task_ids[task_group_name].append(task.id)
+            pass
+
+        elif self.group_type == "sketch":
+            _search_polices, _ = make_search_policies(
+                "default",
+                None, 
+                tasks,
+                1, 
+                1,
+                None,
+                None,
+                False,
+                None,
+                None,
+                None,
+            )
+            for task_id, task in enumerate(tasks):
+                task.sketches = _search_polices[task_id].generate_sketches()
+                task.sketches = [str(sketch) for sketch in task.sketches]
+                task_group_name = task.sketches[0]
+                if task_group_name not in self.grouped_task_ids.keys():
+                    self.grouped_task_ids[task_group_name] = []
+                self.grouped_task_ids[task_group_name].append(task.id)
+
+        """ parameter passing: select representative task"""
+
+        self.target_task_ids = {}
+        self.sub_task_ids = {}
+        for group_name in self.grouped_task_ids.keys():
+            input_shapes = {}
+            for i, task_idx in enumerate(self.grouped_task_ids[group_name]):
+                input_shapes[i] = eval(self.tasks[task_idx].workload_key)[1:]
+                def flatten(lst):
+                    result = []
+                    for item in lst:
+                        if isinstance(item, list):
+                            result.extend(flatten(item))
+                        else:
+                            result.append(item)
+                    return result
+                
+                input_shapes[i] = flatten(input_shapes[i])
+                input_shapes[i] = np.array(input_shapes[i]).flatten()
+            
+            input_shapes = pd.DataFrame(input_shapes)
+
+            cosine_sim = cosine_similarity(input_shapes.T)
+            cosine_sim_df = pd.DataFrame(cosine_sim, index=input_shapes.columns, columns=input_shapes.columns)
+            mean_cosine_sim = cosine_sim_df.mean(axis=0)
+            max_index = mean_cosine_sim.idxmax()
+
+            self.target_task_ids[group_name] = self.grouped_task_ids[group_name][max_index]
+            self.sub_task_ids[group_name] = [i for i in self.grouped_task_ids[group_name] if i != max_index]
+
+        self.target_states = {
+            group_name: [] for group_name in self.grouped_task_ids.keys()
+        }
+        self.top_n = 2
 
         self.strategy = strategy
         self.load_log_file = load_log_file
@@ -318,7 +446,7 @@ class TaskScheduler:
         self.callbacks = (
             callbacks
             if callbacks is not None
-            else [PrintTableInfo(), LogEstimatedLatency("total_latency.tsv")]
+            else [PrintTableInfo(), LogEstimatedLatency(log_file_name)]
         )
 
         assert len(self.tasks) != 0, "No tasks"
@@ -329,6 +457,7 @@ class TaskScheduler:
 
         # task_best_cts[i] saves the round task i found the best latency
         self.task_best_cts = [0 for _ in range(len(self.tasks))]
+        self.results = {}
 
         # task_costs_history[i] saves the latency history of task i
         self.task_costs_history = [[] for _ in range(len(self.tasks))]
@@ -338,6 +467,10 @@ class TaskScheduler:
         self.cur_score = self._compute_score(self.best_costs)
 
         self.tune_option = self.measurer = self.search_policies = None
+
+        self.target_search_policies = None
+        self.sub_search_policies = None
+
         self.ct = self.best_ct = self.best_score = self.tic = None
         self.num_measures_per_round = None
         self.dead_tasks = set()
@@ -427,31 +560,98 @@ class TaskScheduler:
         if self.load_log_file:
             self._restore_status(self.load_log_file, self.num_measures_per_round)
 
+        self.target_task_search_policies_per_group = {}
+        self.grouped_subtask_ids = {}
+        _target_task_ids = []
+
+        self.cost_model = None
+        for group_name in self.grouped_task_ids.keys():
+            if len(self.grouped_task_ids[group_name]) == 1:
+                if group_name not in self.grouped_subtask_ids:
+                    self.grouped_subtask_ids[group_name] = []
+                self.grouped_subtask_ids[group_name].append(self.grouped_task_ids[group_name])
+                continue
+            else:
+                _target_task_ids.append(self.target_task_ids[group_name])
+                self.target_task_search_policies_per_group[group_name], self.cost_model = \
+                    make_search_policies(
+                        search_policy,
+                        search_policy_params,
+                        [self.tasks[self.target_task_ids[group_name]]],
+                        self.num_measures_per_round,
+                        tune_option.verbose,
+                        self.load_model_file,
+                        self.load_log_file,
+                        adapative_training,
+                        None,
+                        None,
+                        self.cost_model,
+                        disable_cost_model_update,
+                        psa_model_type
+                    )
+                self.grouped_subtask_ids[group_name] = []
+                for _task_id in self.grouped_task_ids[group_name]:
+                    if _task_id != self.target_task_ids[group_name]:
+                        self.grouped_subtask_ids[group_name].append(_task_id)
+
+        for group_name in self.target_task_search_policies_per_group.keys():
+            _grouped_task_ids = self.grouped_task_ids[group_name]
+            num_target_tune = len(_grouped_task_ids)
+            if num_target_tune > 10:
+                num_target_tune = 10
+            
+            print("num_target_tune: ", num_target_tune)
+
+            for i in range(num_target_tune):
+                if self.target_task_ids[group_name] not in self.dead_tasks:
+                    self._tune_target_task(self.target_task_ids[group_name])
+
+        self._target_states = {
+            group_name: [state for _, state, sketch in self.target_states[group_name]] for group_name in self.target_task_search_policies_per_group
+        }
+        self._target_sketches = {
+            group_name: self.target_states[group_name][0][2] for group_name in self.target_task_search_policies_per_group
+        }
+
+        self.id_to_subtask_id = {}; _cnt = 0
+        for i, task in enumerate(self.tasks):
+            if i in _target_task_ids:
+                continue
+            self.id_to_subtask_id[i] = _cnt
+            _cnt += 1
+        self.subtask_id_to_id = {v: k for k, v in self.id_to_subtask_id.items()}
+
+        print("target task: ", _target_task_ids)
+        print("sub task: ", list(self.id_to_subtask_id.items()))
+        self.num_measures_per_round = self.num_measures_per_round
         # make one search policy for one task
-        self.search_policies = make_search_policies(
+        self.sub_search_policies, _ = make_search_policies(
             search_policy,
             search_policy_params,
-            self.tasks,
+            [task for i, task in enumerate(self.tasks) if i not in _target_task_ids],
             self.num_measures_per_round,
             tune_option.verbose,
             self.load_model_file,
             self.load_log_file,
             adapative_training,
+            self._target_states,
+            self._target_sketches,
+            self.cost_model,
             disable_cost_model_update,
             psa_model_type
         )
 
         # do a round robin first to warm up
-        for idx in range(len(self.tasks)):
-            # skip warming up this task if it has been tuned before (restored from the log file)
-            if not self.task_cts[idx]:
-                self._tune_task(idx)
+        for task_idx in self.id_to_subtask_id.keys():
+            if self.task_cts[task_idx] == 0:
+                self._tune_sub_task(task_idx)
+
         self.best_ct = self.ct
         self.best_score = self.cur_score
 
         # use the specific strategy to choose workload to tune
         task_idx = -1
-        while self.ct < num_measure_trials and len(self.dead_tasks) < len(self.tasks):
+        while self.ct < tune_option.num_measure_trials and len(self.dead_tasks) < len(self.tasks):
             if self.strategy == "round-robin":
                 task_idx = (task_idx + 1) % len(self.tasks)
                 while task_idx in self.dead_tasks:
@@ -516,7 +716,11 @@ class TaskScheduler:
             else:
                 raise ValueError("Invalid strategy: " + self.strategy)
 
-            self._tune_task(task_idx)
+            if task_idx in self.id_to_subtask_id.keys():
+                self._tune_sub_task(task_idx)
+            else:
+                self._tune_target_task(task_idx)
+
             self._adjust_similarity_group(task_idx)
 
             if self.cur_score < self.best_score:
@@ -624,6 +828,87 @@ class TaskScheduler:
 
         for callback in self.callbacks:
             callback.finish(self)
+
+    def _tune_sub_task(self, task_idx):
+        """Tune the select task for one round"""
+
+        # Run pre-tune callbacks
+        for callback in self.callbacks:
+            callback.pre_tune(self, task_idx)
+
+        measure_inputs, measure_results = self.sub_search_policies[self.id_to_subtask_id[task_idx]].continue_search_one_round(
+            self.num_measures_per_round, self.measurer
+        )
+
+        self.task_cts[task_idx] += 1
+
+        for res in measure_results:
+            cost = array_mean(res.costs)
+            if cost < self.best_costs[task_idx]:
+                self.task_best_cts[task_idx] = self.task_cts[task_idx]
+                self.best_costs[task_idx] = cost
+
+        # Stop tuning this task in the rest of the process if its search space has been
+        # fully explored or it has no improvement for a long while.
+        no_change_trials = (
+            self.task_cts[task_idx] - self.task_best_cts[task_idx]
+        ) * self.num_measures_per_round
+        if len(measure_inputs) == 0 or no_change_trials > self.early_stopping_task:
+            self.dead_tasks.add(task_idx)
+
+        self.task_costs_history[task_idx].append(self.best_costs[task_idx])
+
+        self.ct += len(measure_inputs)
+        self.cur_score = self._compute_score(self.best_costs)
+
+        # Run post-tune callbacks
+        for callback in self.callbacks:
+            callback.post_tune(self, task_idx)
+
+    def _tune_target_task(self, task_idx):
+        # Rune pre-tune callbacks
+        for callback in self.callbacks:
+            callback.pre_tune(self, task_idx)
+        
+        if self.group_type == "operator":
+            group_name = task_desc_to_group_name(self.tasks[task_idx].desc)
+        elif self.group_type == "sketch":
+            group_name = self.tasks[task_idx].sketches[0]
+        # measures_inputs, measure_results = self.t
+        measure_inputs, measure_results = self.target_task_search_policies_per_group[group_name][0].continue_search_one_round(
+            self.num_measures_per_round, self.measurer
+        )
+        self.task_cts[task_idx] += 1
+
+        for inp, res in zip(measure_inputs, measure_results):
+            if res.error_no != 0:
+                continue
+            cost = array_mean(res.costs)
+            if cost < self.best_costs[task_idx]:
+                self.task_best_cts[task_idx] = self.task_cts[task_idx]
+                self.best_costs[task_idx] = cost
+            
+            if len(self.target_states[group_name]) < self.top_n:
+                heapq.heappush(self.target_states[group_name], (cost, inp.state, inp.sketch))
+            else:
+                heapq.heappushpop(self.target_states[group_name], (cost, inp.state, inp.sketch))
+
+        # Stop tuning this task in the rest of the process if its search space has been
+        # fully explored or it has no improvement for a long while.
+        no_change_trials = (
+            self.task_cts[task_idx] - self.task_best_cts[task_idx]
+        ) * self.num_measures_per_round
+        if len(measure_inputs) == 0 or no_change_trials > self.early_stopping_task:
+            self.dead_tasks.add(task_idx)
+
+        self.task_costs_history[task_idx].append(self.best_costs[task_idx])
+
+        self.ct += len(measure_inputs)
+        self.cur_score = self._compute_score(self.best_costs)
+
+        # Run post-tune callbacks
+        for callback in self.callbacks:
+            callback.post_tune(self, task_idx)
 
 
     def _tune_task(self, task_idx):

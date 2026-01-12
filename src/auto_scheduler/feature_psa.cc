@@ -630,8 +630,7 @@ void GetPerStoreFeaturePSA(const Stmt& stmt,
   // std::cout << "GetPerStoreFeaturePSA\t func in done" << std::endl;
 }
 
-// void GetPerStoreFeaturesWorkerFuncPSA(const SearchTask& task, const State& state, int max_n_bufs,
-//                                    std::vector<float>* feature, std::atomic<int>* error_ct) {
+
 void GetPerStoreFeaturesWorkerFuncPSA(const SearchTask& task, const State& state,
                                    std::vector<float>* feature, std::atomic<int>* error_ct) {
   te::Schedule sch;
@@ -710,20 +709,7 @@ void GetPerStoreFeaturesWorkerFuncPSA(const SearchTask& task, const State& state
   }
 }
 
-// void GetPerStoreFeaturesFromStatesPSA(const Array<State>& states, const SearchTask& task,
-//                                    int skip_first_n_feature_extraction, int max_n_bufs,
-//                                    std::vector<std::vector<float>>* features) {
-//   // extract features
-//   features->assign(states.size(), std::vector<float>());
 
-//   std::atomic<int> error_ct(0);
-
-//   support::parallel_for(skip_first_n_feature_extraction, states.size(),
-//                         [&task, &states, &max_n_bufs, &features, &error_ct](int i) {
-//                           GetPerStoreFeaturesWorkerFuncPSA(task, states[i], max_n_bufs,
-//                                                         &(*features)[i], &error_ct);
-//                         });
-// }
 void GetPerStoreFeaturesFromStatesPSA(const Array<State>& states, const SearchTask& task,
                                    int skip_first_n_feature_extraction, 
                                    std::vector<std::vector<float>>* features) {
@@ -891,46 +877,6 @@ TVMByteArray SerializeFeaturesPSA(std::vector<std::vector<float>>&& features,
 
   return TVMByteArray{out_data->data(), total_bytes};
 }
-
-// TVMByteArray SerializeFeaturesPSA(std::vector<std::vector<float>>&& features,
-//                                std::vector<char>* out_data) {
-//   size_t total_bytes = 0;
-//   std::vector<int> size_vector;
-
-//   int n = features.size();
-
-//   // serialize sizes
-//   size_t size_vector_size = 1 + n;
-//   total_bytes += size_vector_size * sizeof(int);
-
-//   size_vector.reserve(size_vector_size);
-//   size_vector.push_back(features.size());
-//   for (const auto& x : features) {
-//     size_vector.push_back(static_cast<int>(x.size()));
-//     total_bytes += sizeof(float) * x.size();
-//   }
-
-//   CHECK_EQ(size_vector.size(), size_vector_size);
-
-//   // allocate memory
-//   out_data->reserve(total_bytes);
-//   char* ptr = out_data->data();
-
-//   // serialize size_vector
-//   memmove(ptr, reinterpret_cast<char*>(size_vector.data()), size_vector.size() * sizeof(int));
-//   ptr += size_vector.size() * sizeof(int);
-
-//   // serialize features
-//   for (auto& x : features) {
-//     memmove(ptr, x.data(), sizeof(float) * x.size());
-//     ptr += sizeof(float) * x.size();
-//     x.clear();
-//   }
-
-//   CHECK_EQ(ptr - out_data->data(), total_bytes);
-
-//   return TVMByteArray{out_data->data(), total_bytes};
-// }
 
 TVM_REGISTER_GLOBAL("auto_scheduler.GetPerStoreFeaturesFromStatesPSA")
     .set_body([](TVMArgs args, TVMRetValue* ret) {

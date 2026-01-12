@@ -103,6 +103,12 @@ class SketchPolicy;
  */
 class SketchPolicyNode : public SearchPolicyNode {
  public:
+  /*! \brief the target states*/
+  // Map<String, State> target_states
+  Array<State> target_states;
+  std::vector<std::vector<std::tuple<size_t, size_t, size_t, std::vector<int>>>> target_sp_steps;
+
+  std::string target_sketch;
   /*! \brief The cost model to estimate the complete schedules. */
   CostModel program_cost_model;
   /*! \brief The Parameterized Static Analyzer to simplely estimate the complete schedules. */
@@ -216,7 +222,7 @@ class SketchPolicy : public SearchPolicy {
    * \param init_search_callbacks SearchCallback to be called before schedule search.
    */
   SketchPolicy(SearchTask task, CostModel program_cost_model, CostModel program_cost_model_PSA, Map<String, ObjectRef> params,
-               int seed, int verbose, Optional<Array<SearchCallback>> init_search_callbacks);
+    int seed, int verbose, Optional<Array<SearchCallback>> init_search_callbacks, Array<State> target_states, std::string target_sketch="");
 
   TVM_DEFINE_MUTABLE_OBJECT_REF_METHODS(SketchPolicy, SearchPolicy, SketchPolicyNode);
 };
